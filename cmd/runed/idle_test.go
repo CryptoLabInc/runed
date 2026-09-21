@@ -13,8 +13,8 @@ func TestParseIdleTimeout_Default(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if got != 10*time.Minute {
-		t.Fatalf("default = %v; want 10m", got)
+	if got != 90*time.Second {
+		t.Fatalf("default = %v; want 90s", got)
 	}
 }
 

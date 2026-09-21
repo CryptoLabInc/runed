@@ -107,7 +107,9 @@ After `RUNED_IDLE_TIMEOUT` without an embedding RPC, only the `llama-server` chi
 | `RUNED_MODEL` | Use an explicit GGUF model and skip that download. | Unset |
 | `RUNED_MODEL_VARIANT` | Select a named model from the manifest. | `default_model` |
 | `RUNED_CTX_SIZE` | Maximum input context passed to `llama-server`. | `2048` |
-| `RUNED_IDLE_TIMEOUT` | Suspend the model backend after this idle duration. | `10m` |
+| `RUNED_THREADS` | Compute threads for `llama-server` (`-t`). More than 4 only spins on Apple Silicon; `0` = llama-server default. | `min(4, NumCPU)` |
+| `RUNED_LOW_MEMORY` | `1` keeps micro-batches below the BLAS threshold so the backend's resident footprint stays ~170 MB instead of ~1 GB, at ~3× CPU per embed. For 8–16 GB machines. | `0` |
+| `RUNED_IDLE_TIMEOUT` | Suspend the model backend after this idle duration. A cold restart costs about one embed (~0.3–0.6 s). | `90s` |
 
 `RUNED_MANIFEST` should use HTTPS in production. Artifact hashes protect downloads only after the manifest itself has been trusted.
 

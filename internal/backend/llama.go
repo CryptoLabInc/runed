@@ -43,7 +43,25 @@ type Config struct {
 	LogPath    string // if non-empty, stderr → file
 	Host       string // default 127.0.0.1
 	CtxSize    int    // default 2048; --ctx-size in tokens = max input length (llama-server rejects longer input with HTTP 400)
+	// Threads caps llama-server's compute threads (-t). 0 = llama-server's own
+	// default (all cores). Measured 2026-09-21 on an M4 Pro (CPU-only build):
+	// wall time stops improving past 4 threads while CPU time keeps rising —
+	// the extra threads spin. See rune-bench/bench/runed-laptop-energy-2026-09-21.
+	Threads int
+	// LowMemory keeps micro-batches below the BLAS threshold (16 tokens) so
+	// the Accelerate/BLAS dequant scratch (~850 MB dirty on the tied 151k×1024
+	// embedding matrix, held for the life of the process) is never allocated.
+	// Footprint ~170 MB instead of ~1 GB, at ~3× CPU per embed (still ~1 CPU-s)
+	// and ~2× latency. For 8–16 GB machines.
+	LowMemory bool
 }
+
+// Micro-batch sizes. The default sits above llama.cpp's BLAS threshold (32
+// tokens) for speed; LowMemory sits below it to avoid the dequant scratch.
+const (
+	defaultBatch   = 256
+	lowMemoryBatch = 16
+)
 
 // ServingState is the backend's current ability to serve embeddings, as
 // reported through the daemon's Health RPC.
@@ -274,7 +292,13 @@ func (b *LlamaBackend) restartIfDead(dctx context.Context) error {
 	return nil
 }
 
-func (b *LlamaBackend) startLocked(ctx context.Context) error {
+// args builds the llama-server command line from cfg. Pure so tests can
+// assert flags without spawning a child.
+func (b *LlamaBackend) args() []string {
+	batch := defaultBatch
+	if b.cfg.LowMemory {
+		batch = lowMemoryBatch
+	}
 	args := []string{
 		"--model", b.cfg.ModelPath,
 		"--embeddings",
@@ -293,14 +317,21 @@ func (b *LlamaBackend) startLocked(ctx context.Context) error {
 		// Smaller physical batch + quantized KV: compute scratch scales with
 		// ubatch and the KV with ctx×precision; neither changes results or the
 		// max input length, only peak memory (and adds modest latency).
-		"--batch-size", "256",
-		"--ubatch-size", "256",
+		"--batch-size", strconv.Itoa(batch),
+		"--ubatch-size", strconv.Itoa(batch),
 		"--cache-type-k", "q8_0",
 		"--cache-type-v", "q8_0",
 		"--host", b.cfg.Host,
 		"--port", "0", // OS-assigned
 	}
-	cmd := exec.CommandContext(ctx, b.cfg.BinaryPath, args...)
+	if b.cfg.Threads > 0 {
+		args = append(args, "-t", strconv.Itoa(b.cfg.Threads))
+	}
+	return args
+}
+
+func (b *LlamaBackend) startLocked(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, b.cfg.BinaryPath, b.args()...)
 
 	// Merged stdout+stderr (llama-server writes startup info to stderr mostly)
 	stderr, err := cmd.StderrPipe()

@@ -19,12 +19,17 @@
 //	RUNED_CTX_SIZE        Max input length in tokens; lower = less KV-cache memory (default: 2048).
 //	RUNED_MODEL_VARIANT   Override manifest.default_model (e.g. "qwen3-embedding-0.6b.q8_0").
 //	RUNED_MANIFEST        Manifest URL for self-bootstrap. Overrides DefaultManifestURL baked at build.
+//	RUNED_THREADS         llama-server compute threads (-t). Default min(4, NumCPU);
+//	                      0 = llama-server default (all cores — wasteful, they spin).
+//	RUNED_LOW_MEMORY      "1"/"true": keep micro-batches below the BLAS threshold so
+//	                      llama-server's resident footprint stays ~170 MB instead of
+//	                      ~1 GB, at ~3x CPU per embed. For 8-16 GB machines.
 //	RUNED_IDLE_TIMEOUT    Idle duration after which llama-server is stopped to
 //	                      release model weights from memory. runed itself
 //	                      stays up; the next Embed/EmbedBatch RPC resurrects
 //	                      the backend via backend.EnsureStarted (cold-start
 //	                      latency paid only on that first post-idle request).
-//	                      Default 10m; "0" disables backend suspend.
+//	                      Default 90s; "0" disables backend suspend.
 //
 // The daemon listens on $RUNED_HOME/embedding.sock (UDS) and terminates
 // gracefully on SIGINT, SIGTERM, or a Shutdown RPC. Graceful termination
@@ -43,6 +48,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -126,6 +132,9 @@ func run() error {
 			logger.Warn("invalid RUNED_CTX_SIZE, using default", "value", v)
 		}
 	}
+
+	threads := parseThreads(logger)
+	lowMemory := parseLowMemory(logger)
 
 	// Listen before self-bootstrap so clients can poll Health for
 	// STATUS_LOADING + Phase/progress instead of dial failures during
@@ -219,6 +228,8 @@ func run() error {
 		ModelPath:  model,
 		LogPath:    filepath.Join(paths.Logs, "llama-server.log"),
 		CtxSize:    ctxSize,
+		Threads:    threads,
+		LowMemory:  lowMemory,
 	})
 	// NOTE: backend uses exec.CommandContext(ctx, ...) internally, which means
 	// the child llama-server dies when this ctx is Done. We therefore pass the
@@ -251,13 +262,16 @@ func run() error {
 		logger.Info("idle backend-suspend enabled", "timeout", idleTimeout.String())
 		go func() {
 			// Idle policy: when no RPC arrives for RUNED_IDLE_TIMEOUT, stop the
-			// llama-server child to release its memory (~470MB+ of model
-			// weights). runed itself stays up so the gRPC socket remains
-			// reachable — the next Embed/EmbedBatch RPC triggers
-			// backend.EnsureStarted which re-spawns llama-server, paying a
-			// cold-start latency hit (~hundreds of ms) only on that first
-			// post-idle request. Ticker cadence is 30s, so observed suspend
-			// latency is RUNED_IDLE_TIMEOUT + up to 30s.
+			// llama-server child to release its memory. The weights themselves
+			// are a clean mmap the OS can reclaim; what this actually frees is
+			// the ~1 GB of dirty BLAS scratch llama-server holds after its
+			// first real embed. runed itself stays up so the gRPC socket
+			// remains reachable — the next Embed/EmbedBatch RPC triggers
+			// backend.EnsureStarted which re-spawns llama-server. Measured
+			// cold start is ~0.3-0.6 s wall / ~0.45 CPU-s (about one embed's
+			// worth), so suspending aggressively is nearly free. Ticker
+			// cadence is 30s, so observed suspend latency is
+			// RUNED_IDLE_TIMEOUT + up to 30s.
 			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -530,7 +544,50 @@ func sha256File(path string) (string, error) {
 func parseIdleTimeout() (time.Duration, error) {
 	raw := os.Getenv("RUNED_IDLE_TIMEOUT")
 	if raw == "" {
-		return 10 * time.Minute, nil
+		return defaultIdleTimeout, nil
 	}
 	return time.ParseDuration(raw)
+}
+
+// defaultIdleTimeout: llama-server holds ~1 GB of dirty scratch after its
+// first embed and a cold start costs about one embed, so unload promptly.
+const defaultIdleTimeout = 90 * time.Second
+
+// defaultThreads caps llama-server compute threads. 4 is the measured knee
+// on Apple Silicon (wall flat beyond 4, CPU still rising); never more than
+// the machine has.
+func defaultThreads() int {
+	n := runtime.NumCPU()
+	if n > 4 {
+		n = 4
+	}
+	return n
+}
+
+// parseThreads reads RUNED_THREADS. Unset → defaultThreads(); "0" → 0
+// (llama-server's own default); invalid → default with a warning.
+func parseThreads(logger *slog.Logger) int {
+	raw := os.Getenv("RUNED_THREADS")
+	if raw == "" {
+		return defaultThreads()
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		logger.Warn("invalid RUNED_THREADS, using default", "value", raw, "default", defaultThreads())
+		return defaultThreads()
+	}
+	return n
+}
+
+// parseLowMemory reads RUNED_LOW_MEMORY ("1"/"true" → on).
+func parseLowMemory(logger *slog.Logger) bool {
+	raw := os.Getenv("RUNED_LOW_MEMORY")
+	switch strings.ToLower(raw) {
+	case "", "0", "false":
+		return false
+	case "1", "true":
+		return true
+	}
+	logger.Warn("invalid RUNED_LOW_MEMORY, treating as off", "value", raw)
+	return false
 }
