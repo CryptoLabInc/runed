@@ -87,7 +87,7 @@ func main() {
 On first boot, `runed` performs the following sequence:
 
 1. Resolve `RUNED_HOME` and the daemon socket.
-2. Fetch the release manifest over HTTPS.
+2. Fetch the release manifest over HTTPS and verify its release signature (`manifest.json.sig`).
 3. Download and verify the platform-specific `llama-server` archive.
 4. Download and verify the selected Qwen3 GGUF model.
 5. Launch `llama-server` on an ephemeral loopback port.
