@@ -195,7 +195,7 @@ jobs:
         id: meta
         run: echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
 
-      - name: Refuse an already-published release
+      - name: Refuse an existing release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -207,9 +207,10 @@ jobs:
           if is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>"$err"); then
             if [ "$is_draft" != "true" ]; then
               echo "::error::release $TAG is already published; refusing to overwrite it"
-              exit 1
+            else
+              echo "::error::a draft release for $TAG is left from an earlier run; delete it, then re-run"
             fi
-            echo "release $TAG exists as a draft; continuing"
+            exit 1
           elif grep -qi 'not found' "$err"; then
             echo "no release for $TAG yet"
           else
