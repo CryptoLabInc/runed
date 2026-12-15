@@ -35,3 +35,8 @@ set(GGML_BLAS               OFF     CACHE BOOL   "")
 # binary that may run on a different CPU than it was built on (CI runners
 # generally have newer CPUs than user laptops).
 set(GGML_NATIVE             OFF     CACHE BOOL   "")
+
+# Minimum macOS: pin it, or it follows the SDK of whatever macOS image the
+# runner has (macos-latest moves), silently dropping older Macs. Ignored on
+# other platforms.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "")
