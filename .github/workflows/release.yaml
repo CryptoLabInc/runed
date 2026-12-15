@@ -167,13 +167,20 @@ jobs:
           path: dist/
           retention-days: 7
 
-  publish:
-    name: Publish GitHub Release
+  # ─── Release: draft → sign → publish ───────────────────────────────
+  # Assets go up on a draft release first. The sign job (the only job
+  # with the release-signing environment and its key) signs the hash
+  # files on the draft and self-verifies against release-keys.pem before
+  # uploading the .sig files; only then is the release published.
+  draft:
+    name: Draft GitHub Release
     needs: build
     runs-on: ubuntu-latest
     if: github.event_name == 'push' || inputs.dry_run == 'false'
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -187,6 +194,29 @@ jobs:
       - name: Resolve version
         id: meta
         run: echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Refuse an already-published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          err=$(mktemp)
+          if is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>"$err"); then
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::release $TAG is already published; refusing to overwrite it"
+              exit 1
+            fi
+            echo "release $TAG exists as a draft; continuing"
+          elif grep -qi 'not found' "$err"; then
+            echo "no release for $TAG yet"
+          else
+            cat "$err" >&2
+            echo "::error::could not check for an existing release $TAG"
+            exit 1
+          fi
 
       - name: Generate manifest
         working-directory: dist/
@@ -218,11 +248,12 @@ jobs:
           jq . manifest.json > /dev/null
           cat manifest.json
 
-      - name: Create release and upload assets
+      - name: Create draft release and upload assets
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.version }}
           name: ${{ steps.meta.outputs.version }}
+          draft: true
           prerelease: true
           generate_release_notes: true
           fail_on_unmatched_files: true
@@ -230,3 +261,118 @@ jobs:
             dist/manifest.json
             dist/*.tar.gz
             dist/*.sha256
+
+  sign:
+    name: Sign release hash files
+    needs: draft
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sign manifest.json and *.tar.gz.sha256
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.draft.outputs.tag }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          KEYS_FILE: release-keys.pem
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          key="$work/signing-key.pem"
+          cleanup() {
+            if [ -f "$key" ]; then shred -u "$key" 2>/dev/null || rm -f "$key"; fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::RELEASE_SIGNING_KEY is not set for the release-signing environment"
+            exit 1
+          fi
+
+          is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::release $TAG is not a draft; refusing to sign it"
+            exit 1
+          fi
+
+          # One file per PEM block of the trusted key set.
+          awk -v dir="$work" '
+            /-----BEGIN PUBLIC KEY-----/ { n++; f = sprintf("%s/pub-%d.pem", dir, n) }
+            f { print > f }
+            /-----END PUBLIC KEY-----/ { close(f); f = "" }
+          ' "$KEYS_FILE"
+          set -- "$work"/pub-*.pem
+          if [ ! -f "$1" ]; then
+            echo "::error::$KEYS_FILE contains no public key; add the release keys before releasing"
+            exit 1
+          fi
+
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          chmod 600 "$key"
+
+          mkdir "$work/assets"
+          gh release download "$TAG" --dir "$work/assets" \
+            --pattern manifest.json --pattern '*.tar.gz.sha256'
+          if [ ! -f "$work/assets/manifest.json" ]; then
+            echo "::error::draft $TAG has no manifest.json"
+            exit 1
+          fi
+          if ! ls "$work"/assets/*.tar.gz.sha256 >/dev/null 2>&1; then
+            echo "::error::draft $TAG has no *.tar.gz.sha256 files"
+            exit 1
+          fi
+
+          for f in "$work"/assets/manifest.json "$work"/assets/*.tar.gz.sha256; do
+            name=$(basename "$f")
+            openssl dgst -sha384 -sign "$key" -out "$f.sig" "$f"
+            ok=0
+            for pub in "$work"/pub-*.pem; do
+              if openssl dgst -sha384 -verify "$pub" -signature "$f.sig" "$f" >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+            done
+            if [ "$ok" != 1 ]; then
+              echo "::error::signature for $name does not verify against $KEYS_FILE"
+              exit 1
+            fi
+            echo "signed $name"
+          done
+
+          gh release upload "$TAG" "$work"/assets/*.sig --clobber
+
+  publish:
+    name: Publish GitHub Release
+    needs: [draft, sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the signed draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.draft.outputs.tag }}
+        run: |
+          set -euo pipefail
+          is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::release $TAG is already published; refusing to publish again"
+            exit 1
+          fi
+          assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          for name in $(printf '%s\n' "$assets" | grep -E '^manifest\.json$|\.tar\.gz\.sha256$'); do
+            if ! printf '%s\n' "$assets" | grep -Fxq "$name.sig"; then
+              echo "::error::$name has no signature on draft $TAG"
+              exit 1
+            fi
+          done
+          gh release edit "$TAG" --draft=false --prerelease
