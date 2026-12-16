@@ -35,7 +35,7 @@ jobs:
         include:
           # Full-stack tarballs: runed + rundemo + llama-server.
           # (Windows support is dropped for now — no Windows target here.)
-          - { runner: macos-14,         goos: darwin, goarch: arm64 }
+          - { runner: macos-latest,     goos: darwin, goarch: arm64 }
           - { runner: ubuntu-22.04,     goos: linux,  goarch: amd64 }
           - { runner: ubuntu-22.04-arm, goos: linux,  goarch: arm64 }
 

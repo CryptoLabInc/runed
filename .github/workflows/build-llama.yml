@@ -66,7 +66,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-14,         os: darwin, arch: arm64 }
+          - { runner: macos-latest,     os: darwin, arch: arm64 }
           - { runner: ubuntu-22.04,     os: linux,  arch: amd64 }
           - { runner: ubuntu-22.04-arm, os: linux,  arch: arm64 }
 
@@ -175,7 +175,16 @@ jobs:
 
       - name: Sanity check binary
         shell: bash
-        run: bin/llama-server --version
+        run: |
+          set -euo pipefail
+          bin/llama-server --version
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            # ci/llama-cpp-cache.cmake pins the deployment target; a binary
+            # built for a newer macOS would not start on older Macs.
+            minos=$(otool -l bin/llama-server | awk '$1 == "minos" { print $2; exit }')
+            echo "minimum macOS: ${minos}"
+            [ "${minos}" = "14.0" ] || { echo "::error::llama-server minimum macOS is ${minos}, want 14.0" >&2; exit 1; }
+          fi
 
       # ─── GHCR push (only when we built fresh AND we have write perms) ────
       - name: Push llama-server to GHCR
