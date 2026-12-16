@@ -107,12 +107,14 @@ func TestParseReleaseKeys_RejectsOtherPEMBlocks(t *testing.T) {
 	}
 }
 
-// The embedded release-keys.pem must always be loadable: either it
-// carries valid P-384 keys or (before real keys exist) none at all.
+// The embedded release-keys.pem must hold the primary and backup keys.
 func TestEmbeddedReleaseKeysWellFormed(t *testing.T) {
-	_, err := parseReleaseKeys(runed.ReleaseKeysPEM)
-	if err != nil && !errors.Is(err, ErrNoReleaseKey) {
+	keys, err := parseReleaseKeys(runed.ReleaseKeysPEM)
+	if err != nil {
 		t.Fatalf("embedded release-keys.pem: %v", err)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("embedded release-keys.pem holds %d keys, want 2 (primary and backup)", len(keys))
 	}
 }
 
