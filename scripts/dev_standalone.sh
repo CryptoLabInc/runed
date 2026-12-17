@@ -86,12 +86,12 @@ cat <<EOF
 ready.
 
 next:
-  ./bin/runed
-      foreground launch
+  RUNED_ALLOW_UNSIGNED=1 ./bin/runed
+      foreground launch (the dev manifest has no .sig, so allow unsigned)
       first time: downloads tarball (~22 MB) + GGUF (~472 MB) into ~/.runed/
       subsequent: SHA check skips the downloads
 
-  ./bin/rundemo "hello world"
+  RUNED_ALLOW_UNSIGNED=1 ./bin/rundemo "hello world"
       auto-spawns the daemon via ~/.runed/bin/runed (the symlink), embeds,
       prints the result. Verifies spawn + self-bootstrap end-to-end.
 

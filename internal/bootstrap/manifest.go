@@ -102,20 +102,29 @@ func ResolveManifestURL() string {
 	return DefaultManifestURL
 }
 
+// FetchManifest downloads the manifest and its detached signature
+// (<url>.sig), verifies the signature against the built-in release keys,
+// and only then parses it. The URL must be https (or http on loopback),
+// whether it comes from RUNED_MANIFEST or the build-time default.
 func FetchManifest(ctx context.Context) (*Manifest, error) {
 	url := ResolveManifestURL()
 	if url == "" {
 		return nil, ErrManifestURLMissing
 	}
+	if err := checkManifestURL(url); err != nil {
+		return nil, err
+	}
+	sigURL, err := signatureURL(url)
+	if err != nil {
+		return nil, fmt.Errorf("manifest: signature URL: %w", err)
+	}
 
 	// Only the network fetch is retried (reusing the download retry budget):
 	// a transient GitHub CDN 504 at boot must not hard-fail the daemon, but a
-	// deterministic parse/version error is not worth re-fetching for. ctx
-	// cancellation aborts immediately without burning the remaining attempts.
-	var (
-		body    []byte
-		lastErr error
-	)
+	// deterministic parse/version/signature error is not worth re-fetching
+	// for. ctx cancellation aborts immediately without burning the remaining
+	// attempts.
+	var lastErr error
 	backoff := downloadRetryBackoff
 	for attempt := 1; attempt <= maxDownloadAttempts; attempt++ {
 		if attempt > 1 {
@@ -131,42 +140,94 @@ func FetchManifest(ctx context.Context) (*Manifest, error) {
 			}
 			backoff *= retryBackoffMultiplier
 		}
+		var body, sig []byte
+		var signed bool
 		body, lastErr = fetchManifestBody(ctx, url)
 		if lastErr == nil {
-			return parseManifest(body)
+			sig, signed, lastErr = fetchManifestSignature(ctx, sigURL)
 		}
-		if ctx.Err() != nil {
+		if lastErr == nil {
+			return acceptManifest(url, body, sig, signed)
+		}
+		if ctx.Err() != nil || errors.Is(lastErr, ErrInsecureManifestURL) {
 			return nil, lastErr
 		}
 	}
 	return nil, fmt.Errorf("manifest fetch failed after %d attempts: %w", maxDownloadAttempts, lastErr)
 }
 
+// acceptManifest enforces the signature policy before parsing: a present
+// signature must verify; a missing one is accepted only with
+// RUNED_ALLOW_UNSIGNED=1, and then with a warning.
+func acceptManifest(url string, body, sig []byte, signed bool) (*Manifest, error) {
+	if !signed {
+		if os.Getenv(EnvAllowUnsigned) != "1" {
+			return nil, fmt.Errorf("%w: %s.sig not found (set %s=1 only for local development)",
+				ErrManifestUnsigned, url, EnvAllowUnsigned)
+		}
+		slog.Warn("manifest has no signature; accepting it because "+EnvAllowUnsigned+"=1",
+			"url", url)
+	} else if err := verifyReleaseSignature(body, sig); err != nil {
+		return nil, fmt.Errorf("manifest %s: %w", url, err)
+	}
+	return parseManifest(body)
+}
+
 // fetchManifestBody performs a single manifest GET and returns the raw
-// body. It is the retryable unit wrapped by FetchManifest.
+// body. It is part of the retryable unit wrapped by FetchManifest.
 func fetchManifestBody(ctx context.Context, url string) ([]byte, error) {
+	body, status, err := manifestGET(ctx, url, manifestMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("manifest: GET %s: HTTP %d", url, status)
+	}
+	return body, nil
+}
+
+// fetchManifestSignature GETs the detached signature. signed=false means
+// the server answered 404 (no signature published); any other non-200
+// status is an error so a flaky or hostile server cannot make a signed
+// release look unsigned.
+func fetchManifestSignature(ctx context.Context, url string) (sig []byte, signed bool, err error) {
+	body, status, err := manifestGET(ctx, url, signatureMaxBytes)
+	if err != nil {
+		return nil, false, err
+	}
+	switch status {
+	case http.StatusOK:
+		return body, true, nil
+	case http.StatusNotFound:
+		return nil, false, nil
+	default:
+		return nil, false, fmt.Errorf("manifest: GET %s: HTTP %d", url, status)
+	}
+}
+
+func manifestGET(ctx context.Context, url string, maxBytes int64) ([]byte, int, error) {
 	fctx, cancel := context.WithTimeout(ctx, manifestFetchTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(fctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("manifest: build request: %w", err)
+		return nil, 0, fmt.Errorf("manifest: build request: %w", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := manifestClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("manifest: GET %s: %w", url, err)
+		return nil, 0, fmt.Errorf("manifest: GET %s: %w", url, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("manifest: GET %s: HTTP %d", url, resp.StatusCode)
+		return nil, resp.StatusCode, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, manifestMaxBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("manifest: read body: %w", err)
+		return nil, 0, fmt.Errorf("manifest: read %s: %w", url, err)
 	}
-	if int64(len(body)) > manifestMaxBytes {
-		return nil, fmt.Errorf("manifest: body exceeds %d bytes", manifestMaxBytes)
+	if int64(len(body)) > maxBytes {
+		return nil, 0, fmt.Errorf("manifest: %s exceeds %d bytes", url, maxBytes)
 	}
-	return body, nil
+	return body, resp.StatusCode, nil
 }
 
 func parseManifest(body []byte) (*Manifest, error) {

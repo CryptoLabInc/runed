@@ -19,6 +19,8 @@
 //	RUNED_CTX_SIZE        Max input length in tokens; lower = less KV-cache memory (default: 2048).
 //	RUNED_MODEL_VARIANT   Override manifest.default_model (e.g. "qwen3-embedding-0.6b.q8_0").
 //	RUNED_MANIFEST        Manifest URL for self-bootstrap. Overrides DefaultManifestURL baked at build.
+//	                      Must be https (plain http only on loopback); <url>.sig must verify.
+//	RUNED_ALLOW_UNSIGNED  "1" accepts a manifest with no .sig (development only; warns).
 //	RUNED_IDLE_TIMEOUT    Idle duration after which llama-server is stopped to
 //	                      release model weights from memory. runed itself
 //	                      stays up; the next Embed/EmbedBatch RPC resurrects
@@ -44,7 +46,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -352,12 +353,8 @@ func selfBootstrap(ctx context.Context, logger *slog.Logger, paths *bootstrap.Pa
 			"self-bootstrap needed (RUNED_LLAMA_SERVER or RUNED_MODEL unset) but no manifest URL: set %s or rebuild with DEFAULT_MANIFEST_URL",
 			bootstrap.EnvManifest)
 	}
-	// A MITM that rewrites the manifest can also rewrite the SHA256s,
-	// so artifact integrity collapses to "trust the manifest channel."
-	if !strings.HasPrefix(manifestURL, "https://") {
-		logger.Warn("manifest URL is not HTTPS; artifact integrity rests on manifest channel trust",
-			"url", manifestURL)
-	}
+	// FetchManifest refuses non-https (non-loopback) URLs and verifies the
+	// manifest's release signature before the artifact SHA-256s are used.
 	logger.Info("self-bootstrap: fetching manifest", "url", manifestURL)
 	mani, err := bootstrap.FetchManifest(ctx)
 	if err != nil {

@@ -87,7 +87,7 @@ func main() {
 On first boot, `runed` performs the following sequence:
 
 1. Resolve `RUNED_HOME` and the daemon socket.
-2. Fetch the release manifest over HTTPS.
+2. Fetch the release manifest over HTTPS and verify its release signature (`manifest.json.sig`).
 3. Download and verify the platform-specific `llama-server` archive.
 4. Download and verify the selected Qwen3 GGUF model.
 5. Launch `llama-server` on an ephemeral loopback port.
@@ -103,13 +103,14 @@ After `RUNED_IDLE_TIMEOUT` without an embedding RPC, only the `llama-server` chi
 | --- | --- | --- |
 | `RUNED_HOME` | Runtime, model, log, and socket directory. | `~/.runed` |
 | `RUNED_MANIFEST` | Self-bootstrap manifest URL. | Build-time release URL |
+| `RUNED_ALLOW_UNSIGNED` | `1` accepts a manifest with no signature file (development only). | Unset |
 | `RUNED_LLAMA_SERVER` | Use an explicit `llama-server` binary and skip that download. | Unset |
 | `RUNED_MODEL` | Use an explicit GGUF model and skip that download. | Unset |
 | `RUNED_MODEL_VARIANT` | Select a named model from the manifest. | `default_model` |
 | `RUNED_CTX_SIZE` | Maximum input context passed to `llama-server`. | `2048` |
 | `RUNED_IDLE_TIMEOUT` | Suspend the model backend after this idle duration. | `10m` |
 
-`RUNED_MANIFEST` should use HTTPS in production. Artifact hashes protect downloads only after the manifest itself has been trusted.
+`RUNED_MANIFEST` must use HTTPS; plain HTTP is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`). runed also downloads `<manifest URL>.sig` and refuses the manifest unless that signature verifies against the release keys in `release-keys.pem`. For local development with an unsigned manifest, set `RUNED_ALLOW_UNSIGNED=1`; a signature that is present but invalid is always rejected.
 
 An optional `~/.runed/config.json` can specify `runed_binary`, `llama_server`, `model`, `model_variant`, and `idle_timeout`. Environment variables remain useful for one-off development overrides.
 
